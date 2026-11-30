@@ -49,6 +49,8 @@ insightface = "*"
 transformers = ">=4.45"   # CLIP score (c_prompt.py) and age classifier (e_age.py)
 clean-fid = "*"           # dataset-level FID/KID (d_dataset.py)
 pillow = "*"
+ultralytics = "*"         # YOLO licence-plate detector (f_sensitive.py)
+huggingface-hub = "*"     # downloads its weights
 
 [feature.eval-gpu.pypi-dependencies]
 onnxruntime-gpu = ">=1.21"   # insightface on GPU; falls back to the CPU by itself if CUDA does not work
@@ -120,6 +122,8 @@ export = "python eval_suite/export_images.py"
 reject = "python eval_suite/reject_images.py"
 # pixi run analyze --out results/            (resolution + range of every metric of the final dataset -> filtered/analysis/)
 analyze = "python eval_suite/analyze_dataset.py"
+# pixi run -e gpu sensitive --out results/    (F: faces and licence plates anywhere in the frame -> f_sensitive.csv)
+sensitive = "python eval_suite/f_sensitive.py"
 
 [tasks.lab]
 # opens JupyterLab: pixi run lab, then one of the eval_suite/viewer_*.ipynb notebooks
