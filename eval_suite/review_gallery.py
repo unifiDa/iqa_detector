@@ -7,7 +7,7 @@ and serves a page on http://127.0.0.1:<port>. In the page:
 
   * tabs Kept / Discarded / All, a filter on the discard reason, a slider for the thumbnail size;
   * a click selects an image (Shift+click selects the range, "whole frame" selects every image of the frame);
-    double click (or Enter) opens it large, arrows move, Esc closes;
+    double click opens it large, arrows move, Space toggles, Esc closes;
   * in the Kept tab a selection means "discard this one", in the Discarded tab it means "bring it back".
 
 Every change is saved at once (no button to press) to <dest>/manual_review.csv, with one row per image:
@@ -31,6 +31,19 @@ The review is then saved in <out>/sensitive_review/ (or --dest).
   python review_gallery.py --out res_flux --sensitive
   python review_gallery.py --out res_flux --sensitive --min-face-score 0.4 --drop faces
 
+Human review of the inpainted images: with --inpainted RECORDS the gallery reads the fooocus results.json
+(one JSON per line, or a JSON array: record_id, prompt, image_path, mask_path, result[].url) instead of the
+filter tables. Every inpainted image starts in "Kept" (in "Discarded" only if fooocus did not report SUCCESS
+or the file is missing); click the ones to throw away. Each thumbnail shows the original frame on top and the
+inpainted one below (--no-orig: the inpainted only); the large view shows them side by side with the prompt.
+"whole video" selects every frame of the same video. The inpainted file is <folder of mask_path>/<name of
+the url>, the frame id is X of X_mask.png. The review is saved in <out>/inpaint_review/ (or --dest, default
+the folder of RECORDS/inpaint_review/): manual_review.csv also has record_id and prompt, review_rejects.txt
+lists the inpainted images you discarded.
+
+  python review_gallery.py --inpainted /data/results.json --out /data/results
+  python review_gallery.py --inpainted /data/results.json --dest /data/review --no-orig
+
 Only for local use: no authentication, do not expose it on an untrusted network.
 """
 import argparse
@@ -44,6 +57,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 import cv2
+import numpy as np
 import pandas as pd
 
 from common import FILTER_DIR, SENSITIVE_CSV
@@ -51,6 +65,7 @@ from common import FILTER_DIR, SENSITIVE_CSV
 REVIEW_CSV = "manual_review.csv"
 REVIEW_REJECTS = "review_rejects.txt"
 THUMB_DIR = "review_thumbs"
+INPAINT_REVIEW_DIR = "inpaint_review"
 FRAME_RE = re.compile(r"(frame_\d+)")
 
 
@@ -91,6 +106,51 @@ def load_items_sensitive(csv: Path, drop, min_face: float, min_plate: float):
     return items
 
 
+def _clean(p):
+    """Paths copied from a terminal can carry wrapping spaces: the dataset paths have none."""
+    return re.sub(r"\s+", "", p) if isinstance(p, str) else ""
+
+
+def load_items_inpainted(records: Path, with_orig: bool = True):
+    """Items from the fooocus results.json: one per inpainted image (result[]), 'kept' unless fooocus failed."""
+    if not records.exists():
+        raise SystemExit(f"{records} not found")
+    text = records.read_text(encoding="utf-8").strip()
+    recs = json.loads(text) if text.startswith("[") else [json.loads(x) for x in text.splitlines() if x.strip()]
+    items = []
+    for r in recs:
+        mask = _clean(r.get("mask_path"))
+        rid = Path(mask).name[:-len("_mask.png")] if mask.endswith("_mask.png") else _clean(r.get("record_id"))
+        for res in r.get("result") or []:
+            url = _clean(res.get("url"))
+            if not url:
+                continue
+            name = Path(urlparse(url).path).name
+            path = Path(mask).parent / name
+            fail = res.get("finish_reason") not in (None, "SUCCESS")
+            why = f"fooocus: {res.get('finish_reason')}" if fail else ("" if path.exists() else "file missing")
+            it = {"f": name, "path": str(path), "s": "discarded" if why else "kept", "r": why,
+                  "fr": rid.rsplit("_", 1)[0],                 # the video: "whole video" selects all its frames
+                  "rid": rid, "p": r.get("prompt") or ""}
+            if with_orig and r.get("image_path"):
+                it["orig"], it["o"] = _clean(r["image_path"]), 1
+            items.append(it)
+    if not items:
+        raise SystemExit(f"{records}: no inpainted image found (result[].url)")
+    return items
+
+
+def _fit(img, size):
+    h, w = img.shape[:2]
+    k = size / max(h, w)
+    return cv2.resize(img, (max(1, int(w * k)), max(1, int(h * k))), interpolation=cv2.INTER_AREA), k
+
+
+def _tag(img, text):
+    cv2.putText(img, text, (4, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 0), 3, cv2.LINE_AA)
+    cv2.putText(img, text, (4, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1, cv2.LINE_AA)
+
+
 def make_thumb(item, thumb_dir: Path, size: int):
     out = thumb_dir / (Path(item["f"]).stem + ".jpg")
     if out.exists():
@@ -98,9 +158,19 @@ def make_thumb(item, thumb_dir: Path, size: int):
     img = cv2.imread(item["path"])
     if img is None:
         return False
-    h, w = img.shape[:2]
-    k = size / max(h, w)
-    img = cv2.resize(img, (max(1, int(w * k)), max(1, int(h * k))), interpolation=cv2.INTER_AREA)
+    if item.get("orig"):                                 # inpainted review: original on top, inpainted below
+        orig = cv2.imread(item["orig"])
+        if orig is not None:
+            orig = cv2.resize(orig, (img.shape[1], img.shape[0]), interpolation=cv2.INTER_AREA)
+            top, _ = _fit(orig, size)
+            bottom, _ = _fit(img, size)
+            _tag(top, "original")
+            _tag(bottom, "inpainted")
+            sep = np.full((2, top.shape[1], 3), 255, dtype=top.dtype)
+            img, _ = _fit(cv2.vconcat([top, sep, bottom]), size)
+            cv2.imwrite(str(out), img, [cv2.IMWRITE_JPEG_QUALITY, 82])
+            return True
+    img, k = _fit(img, size)
     for b in item.get("boxes", []):                      # detections of stage F: face green, plate red
         x1, y1, x2, y2 = (int(v * k) for v in b["box"])
         cv2.rectangle(img, (x1, y1), (x2, y2), (0, 200, 0) if b["kind"] == "face" else (0, 0, 255), 2)
@@ -139,8 +209,10 @@ class Store:
         for i in self.items:
             human = self.decisions[i["f"]]
             changed = int(human != ("keep" if i["s"] == "kept" else "discard"))
-            rows.append({"file": i["f"], "auto_status": i["s"], "auto_reason": i["r"], "human_decision": human,
-                         "changed": changed, "final_status": "kept" if human == "keep" else "discarded",
+            extra = {"record_id": i["rid"], "prompt": i.get("p", "")} if "rid" in i else {}
+            rows.append({"file": i["f"], **extra, "auto_status": i["s"], "auto_reason": i["r"],
+                         "human_decision": human, "changed": changed,
+                         "final_status": "kept" if human == "keep" else "discarded",
                          "reviewed_at": datetime.now().isoformat(timespec="seconds") if changed else ""})
         pd.DataFrame(rows).to_csv(self.dest / REVIEW_CSV, index=False)
         rej = [r["file"] for r in rows if r["auto_status"] == "kept" and r["human_decision"] == "discard"]
@@ -165,29 +237,32 @@ button.on{background:var(--acc);color:#fff;border-color:var(--acc)}
 .c .m{position:absolute;top:4px;right:4px;font-size:11px;padding:1px 6px;border-radius:9px;color:#fff;display:none}
 .c.flip.k .m{display:block;background:var(--bad)}.c.flip.d .m{display:block;background:var(--good)}
 #lb{position:fixed;inset:0;background:#000d;display:none;align-items:center;justify-content:center;flex-direction:column;z-index:9}
-#lb img{max-width:95vw;max-height:88vh}#lb p{color:#fff;margin:8px}
+#lbw{display:flex;gap:8px;align-items:center}
+#lb img{max-width:95vw;max-height:85vh}#lb.pair img{max-width:47vw}#lb p{color:#fff;margin:8px;max-width:95vw;text-align:center}
 .mut{color:var(--mut)}
 </style>
 <header>
  <span id="tabs"></span>
  <select id="reason"></select>
  <label>size <input id="size" type="range" min="90" max="420" value="160"></label>
- <label><input id="frame" type="checkbox"> whole frame</label>
+ <label><input id="frame" type="checkbox"> <span id="grp">whole frame</span></label>
  <span id="stat" class="mut"></span><span id="saved" class="mut"></span>
 </header>
 <div id="grid"></div>
-<div id="lb"><img id="lbi"><p id="lbt"></p></div>
+<div id="lb"><div id="lbw"><img id="lbo"><img id="lbi"></div><p id="lbt"></p></div>
 <script>
 let ITEMS=[],DEC={},tab="kept",last=null,view=[],open=-1;
 const $=s=>document.querySelector(s);
-const base=f=>ITEMS.find(i=>i.f===f);
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
 const flipped=i=>DEC[i.f]!==(i.s==="kept"?"keep":"discard");
+const cls=i=>"c "+(i.s==="discarded"?"auto-d ":"")+(flipped(i)?"flip "+(i.s==="kept"?"k":"d"):"");
 async function init(){
  const r=await (await fetch("/data")).json();ITEMS=r.items;DEC=r.decisions;
+ if(r.group)$("#grp").textContent="whole "+r.group;
  const tabs=[["kept","Kept"],["discarded","Discarded"],["all","All"]];
  $("#tabs").innerHTML=tabs.map(([k,l])=>`<button data-t="${k}">${l}</button>`).join(" ");
  $("#tabs").onclick=e=>{if(e.target.dataset.t){tab=e.target.dataset.t;render()}};
- $("#reason").onchange=render;$("#frame").onchange=()=>{};
+ $("#reason").onchange=render;
  $("#size").oninput=e=>document.documentElement.style.setProperty("--s",e.target.value+"px");
  render();
 }
@@ -195,13 +270,13 @@ function render(){
  document.querySelectorAll("#tabs button").forEach(b=>b.classList.toggle("on",b.dataset.t===tab));
  const reasons=[...new Set(ITEMS.filter(i=>i.s==="discarded").map(i=>i.r))].sort();
  const cur=$("#reason").value;
- $("#reason").innerHTML=`<option value="">all reasons</option>`+reasons.map(r=>`<option>${r}</option>`).join("");
+ $("#reason").innerHTML=`<option value="">all reasons</option>`+reasons.map(r=>`<option>${esc(r)}</option>`).join("");
  $("#reason").value=reasons.includes(cur)?cur:"";
  const rs=$("#reason").value;
  view=ITEMS.filter(i=>(tab==="all"||i.s===tab)&&(!rs||i.r===rs));
- $("#grid").innerHTML=view.map((i,n)=>`<div class="c ${i.s==="discarded"?"auto-d ":""}${flipped(i)?"flip "+(i.s==="kept"?"k":"d"):""}" data-n="${n}">
+ $("#grid").innerHTML=view.map((i,n)=>`<div class="${cls(i)}" data-n="${n}">
   <img loading="lazy" src="/thumb/${encodeURIComponent(i.f)}"><span class="m">${i.s==="kept"?"discard":"restore"}</span>
-  <span class="t" title="${i.f}">${i.f}${i.r?" · "+i.r:""}</span></div>`).join("");
+  <span class="t" title="${esc(i.f+(i.p?" · "+i.p:""))}">${esc(i.rid||i.f)}${i.r?" · "+esc(i.r):""}</span></div>`).join("");
  stat();
 }
 function stat(){
@@ -215,9 +290,9 @@ function push(ch){Object.assign(pending,ch);clearTimeout(timer);timer=setTimeout
 function toggle(ns){
  const first=view[ns[0]];const to=DEC[first.f]==="keep"?"discard":"keep";const ch={};
  let targets=ns.map(n=>view[n]);
- if($("#frame").checked){const frs=new Set(targets.map(t=>t.fr));targets=ITEMS.filter(i=>frs.has(i.fr)&&view.includes(i))}
+ if($("#frame").checked){const frs=new Set(targets.map(t=>t.fr));targets=view.filter(i=>frs.has(i.fr))}
  targets.forEach(t=>{DEC[t.f]=to;ch[t.f]=to});push(ch);
- targets.forEach(t=>{const n=view.indexOf(t);const el=$(`.c[data-n="${n}"]`);if(el)el.className="c "+(flipped(t)?"flip "+(t.s==="kept"?"k":"d"):"")});
+ targets.forEach(t=>{const el=$(`.c[data-n="${view.indexOf(t)}"]`);if(el)el.className=cls(t)});
  stat();
 }
 $("#grid").addEventListener("click",e=>{const c=e.target.closest(".c");if(!c)return;const n=+c.dataset.n;
@@ -225,18 +300,23 @@ $("#grid").addEventListener("click",e=>{const c=e.target.closest(".c");if(!c)ret
  else toggle([n]);last=n});
 $("#grid").addEventListener("dblclick",e=>{const c=e.target.closest(".c");if(c)show(+c.dataset.n)});
 function show(n){if(n<0||n>=view.length)return;open=n;const i=view[n];$("#lb").style.display="flex";
- $("#lbi").src="/img/"+encodeURIComponent(i.f);$("#lbt").textContent=`${i.f} · ${i.s}${i.r?" · "+i.r:""} · now: ${DEC[i.f]}  (Space toggles)`}
+ $("#lb").classList.toggle("pair",!!i.o);$("#lbo").style.display=i.o?"":"none";
+ if(i.o)$("#lbo").src="/orig/"+encodeURIComponent(i.f);
+ $("#lbi").src="/img/"+encodeURIComponent(i.f);
+ $("#lbt").textContent=(i.o?"left: original · right: inpainted · ":"")+(i.p?`"${i.p}" · `:"")+
+  `${i.f} · ${i.s}${i.r?" · "+i.r:""} · now: ${DEC[i.f]}  (Space toggles)`}
+function close_(){open=-1;$("#lb").style.display="none"}
 document.addEventListener("keydown",e=>{
  if(open<0){return}
- if(e.key==="Escape"){open=-1;$("#lb").style.display="none"}
+ if(e.key==="Escape")close_();
  else if(e.key==="ArrowRight")show(open+1);else if(e.key==="ArrowLeft")show(open-1);
  else if(e.key===" "){e.preventDefault();toggle([open]);show(open)}});
-$("#lb").onclick=e=>{if(e.target.id==="lb"){open=-1;$("#lb").style.display="none"}};
+$("#lb").onclick=e=>{if(e.target.id==="lb"||e.target.id==="lbw")close_()};
 init();
 </script></html>"""
 
 
-def make_handler(store: Store, thumb_dir: Path):
+def make_handler(store: Store, thumb_dir: Path, group: str = ""):
     by_name = store.auto
 
     class H(BaseHTTPRequestHandler):
@@ -250,23 +330,29 @@ def make_handler(store: Store, thumb_dir: Path):
             self.end_headers()
             self.wfile.write(body)
 
+        def send_file(self, p):
+            if p and p.exists():
+                ctype = "image/png" if p.suffix.lower() == ".png" else "image/jpeg"
+                return self.send(200, p.read_bytes(), ctype)
+            return self.send(404, b"", "text/plain")
+
         def do_GET(self):
             path = unquote(urlparse(self.path).path)
             if path == "/":
                 return self.send(200, PAGE.encode(), "text/html; charset=utf-8")
             if path == "/data":
-                items = [{k: i[k] for k in ("f", "s", "r", "fr")} for i in store.items]
-                return self.send(200, json.dumps({"items": items, "decisions": store.decisions}).encode(),
-                                 "application/json")
+                items = [{k: i[k] for k in ("f", "s", "r", "fr", "rid", "p", "o") if k in i} for i in store.items]
+                return self.send(200, json.dumps({"items": items, "decisions": store.decisions,
+                                                  "group": group}).encode(), "application/json")
             if path.startswith("/thumb/"):
                 p = thumb_dir / (Path(path[7:]).stem + ".jpg")
                 return self.send(200, p.read_bytes(), "image/jpeg") if p.exists() else self.send(404, b"", "text/plain")
-            if path.startswith("/img/"):
-                it = by_name.get(Path(path[5:]).name)           # only files of the tables, never arbitrary paths
-                p = Path(it["path"]) if it else None
-                if p and p.exists():
-                    ctype = "image/png" if p.suffix.lower() == ".png" else "image/jpeg"
-                    return self.send(200, p.read_bytes(), ctype)
+            if path.startswith("/img/"):                     # only files of the tables, never arbitrary paths
+                it = by_name.get(Path(path[5:]).name)
+                return self.send_file(Path(it["path"]) if it else None)
+            if path.startswith("/orig/"):
+                it = by_name.get(Path(path[6:]).name)
+                return self.send_file(Path(it["orig"]) if it and it.get("orig") else None)
             self.send(404, b"", "text/plain")
 
         def do_POST(self):
@@ -292,6 +378,9 @@ def build_parser():
                     help="with --sensitive: what puts an image in 'Discarded'")
     ap.add_argument("--min-face-score", type=float, default=0.0, help="with --sensitive: ignore weaker faces")
     ap.add_argument("--min-plate-score", type=float, default=0.0, help="with --sensitive: ignore weaker plates")
+    ap.add_argument("--inpainted", type=Path, default=None, metavar="RECORDS",
+                    help="human review of the inpainted images listed in the fooocus results.json")
+    ap.add_argument("--no-orig", action="store_true", help="with --inpainted: do not show the original frame")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 to reach it from another machine (no password!)")
     ap.add_argument("--thumb", type=int, default=260, help="thumbnail size in pixels (long side)")
@@ -301,7 +390,13 @@ def build_parser():
 
 def main(argv=None):
     a = build_parser().parse_args(argv)
-    if a.sensitive:
+    group = ""
+    if a.inpainted:
+        dest = a.dest or ((a.out if a.out else a.inpainted.parent) / INPAINT_REVIEW_DIR)
+        dest.mkdir(parents=True, exist_ok=True)
+        items = load_items_inpainted(a.inpainted, with_orig=not a.no_orig)
+        group = "video"
+    elif a.sensitive:
         csv = (a.out / SENSITIVE_CSV) if (a.sensitive == "auto" and a.out) else Path(a.sensitive)
         dest = a.dest or ((a.out / "sensitive_review") if a.out else csv.parent / "sensitive_review")
         dest.mkdir(parents=True, exist_ok=True)
@@ -320,7 +415,7 @@ def main(argv=None):
     if missing:
         print(f"[warn] {len(missing)} images cannot be read and will have no thumbnail, e.g. {missing[:3]}")
     store = Store(dest, items)
-    srv = ThreadingHTTPServer((a.host, a.port), make_handler(store, thumb_dir))
+    srv = ThreadingHTTPServer((a.host, a.port), make_handler(store, thumb_dir, group))
     print(f"Open http://{'localhost' if a.host in ('0.0.0.0', '127.0.0.1') else a.host}:{a.port}   (Ctrl+C to stop)")
     print(f"Decisions are saved to {dest / REVIEW_CSV} and {dest / REVIEW_REJECTS}")
     try:
