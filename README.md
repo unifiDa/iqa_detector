@@ -139,6 +139,15 @@ To review every kept image in a single file: `pixi run export --out results/` wr
 
 Images you discard by eye are recorded with `pixi run reject --out results/ --list rejected.txt`, and `pixi run analyze --out results/` describes the final dataset (resolution and range of every metric). Details in [`eval_suite/README.md`](eval_suite/README.md#discarding-images-by-eye).
 
+
+## Review gallery
+
+# Lamarr RAVDNESS
+```sh
+pixi run python review_gallery.py --inpainted /Scratch/Shullani/btb-Ravdness/Dataset/results.jsonl --out /Scratch/Shullani/btb-Ravdness/results/ --no-orig --gender-colors
+```
+
+
 ## License
 
 This project is released under the GNU General Public License v3.0, see [`LICENSE`](LICENSE).

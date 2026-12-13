@@ -8,7 +8,10 @@ and serves a page on http://127.0.0.1:<port>. In the page:
   * tabs Kept / Discarded / All, a filter on the discard reason, a slider for the thumbnail size;
   * a click selects an image (Shift+click selects the range, "whole frame" selects every image of the frame);
     double click opens it large, arrows move, Space toggles, Esc closes;
-  * in the Kept tab a selection means "discard this one", in the Discarded tab it means "bring it back".
+  * in the Kept tab a selection means "discard this one", in the Discarded tab it means "bring it back";
+    the tabs follow the current decision: an image you discard moves to Discarded (and one you bring back to
+    Kept) when the tab is redrawn. Red border = discarded by you, green = brought back, orange = discarded
+    by the automatic step.
 
 Every change is saved at once (no button to press) to <dest>/manual_review.csv, with one row per image:
 
@@ -40,9 +43,18 @@ inpainted one below (--no-orig: the inpainted only); the large view shows them s
 the url>, the frame id is X of X_mask.png. The review is saved in <out>/inpaint_review/ (or --dest, default
 the folder of RECORDS/inpaint_review/): manual_review.csv also has record_id and prompt, review_rejects.txt
 lists the inpainted images you discarded.
+Gender change: the label shows the actor and the gender expected from RAVDESS (odd actor = M, even = F); with
+"click = flag gender change" (or G in the large view) an image gets the flag gender_changed, independent of
+keep/discard. The tab "Gender changed" lists them; manual_review.csv has expected_gender and gender_changed
+(0|1), and gender_changed.txt lists the flagged files.
+With --gender-colors the border of every thumbnail shows the gender of the actor according to the dataset
+(blue = male, purple = female); a discarded image keeps the red border (restored: green, auto-discarded:
+orange), the gender change flag is a yellow inner outline.
 
-  python review_gallery.py --inpainted /data/results.json --out /data/results
-  python review_gallery.py --inpainted /data/results.json --dest /data/review --no-orig
+  python review_gallery.py --inpainted /data/results.jsonl --out /data/results --gender-colors
+
+  python review_gallery.py --inpainted /data/results.jsonl --out /data/results
+  python review_gallery.py --inpainted /data/results.jsonl --dest /data/review --no-orig
 
 Only for local use: no authentication, do not expose it on an untrusted network.
 """
@@ -66,6 +78,7 @@ REVIEW_CSV = "manual_review.csv"
 REVIEW_REJECTS = "review_rejects.txt"
 THUMB_DIR = "review_thumbs"
 INPAINT_REVIEW_DIR = "inpaint_review"
+GENDER_LIST = "gender_changed.txt"
 FRAME_RE = re.compile(r"(frame_\d+)")
 
 
@@ -132,6 +145,10 @@ def load_items_inpainted(records: Path, with_orig: bool = True):
             it = {"f": name, "path": str(path), "s": "discarded" if why else "kept", "r": why,
                   "fr": rid.rsplit("_", 1)[0],                 # the video: "whole video" selects all its frames
                   "rid": rid, "p": r.get("prompt") or ""}
+            actor = rid.split("_")[0].split("-")[-1]
+            if actor.isdigit():                              # RAVDESS: 7th field = actor, odd male, even female
+                it["gd"] = "M" if int(actor) % 2 else "F"
+                it["eg"] = f"A{actor} {it['gd']}"
             if with_orig and r.get("image_path"):
                 it["orig"], it["o"] = _clean(r["image_path"]), 1
             items.append(it)
@@ -185,12 +202,16 @@ class Store:
         self.dest, self.items, self.lock = dest, items, threading.Lock()
         self.auto = {i["f"]: i for i in items}
         self.decisions = {i["f"]: ("keep" if i["s"] == "kept" else "discard") for i in items}
+        self.inpainted = any("rid" in i for i in items)      # --inpainted: also the gender_changed flag
+        self.flags = {i["f"]: 0 for i in items}
         prev = dest / REVIEW_CSV
         if prev.exists():
             d = pd.read_csv(prev)
             for r in d.itertuples():
                 if r.file in self.decisions and r.human_decision in ("keep", "discard"):
                     self.decisions[r.file] = r.human_decision
+                if r.file in self.flags and "gender_changed" in d.columns and r.gender_changed == 1:
+                    self.flags[r.file] = 1
             print(f"[resume] {int((d.changed == 1).sum())} changes loaded from {prev}")
 
     def changed(self):
@@ -198,10 +219,16 @@ class Store:
                 if d != ("keep" if self.auto[f]["s"] == "kept" else "discard")]
 
     def set_many(self, changes: dict):
+        """{"d": {file: keep|discard}, "g": {file: 0|1}} (a plain {file: decision} is accepted too)."""
+        if "d" not in changes and "g" not in changes:
+            changes = {"d": changes}
         with self.lock:
-            for f, d in changes.items():
+            for f, d in changes.get("d", {}).items():
                 if f in self.decisions and d in ("keep", "discard"):
                     self.decisions[f] = d
+            for f, g in changes.get("g", {}).items():
+                if f in self.flags:
+                    self.flags[f] = int(bool(g))
             self.save()
 
     def save(self):
@@ -209,14 +236,20 @@ class Store:
         for i in self.items:
             human = self.decisions[i["f"]]
             changed = int(human != ("keep" if i["s"] == "kept" else "discard"))
-            extra = {"record_id": i["rid"], "prompt": i.get("p", "")} if "rid" in i else {}
+            extra = {"record_id": i["rid"], "prompt": i.get("p", ""),
+                     "expected_gender": i.get("eg", "")[-1:]} if "rid" in i else {}
+            flag = {"gender_changed": self.flags[i["f"]]} if self.inpainted else {}
             rows.append({"file": i["f"], **extra, "auto_status": i["s"], "auto_reason": i["r"],
                          "human_decision": human, "changed": changed,
-                         "final_status": "kept" if human == "keep" else "discarded",
-                         "reviewed_at": datetime.now().isoformat(timespec="seconds") if changed else ""})
+                         "final_status": "kept" if human == "keep" else "discarded", **flag,
+                         "reviewed_at": datetime.now().isoformat(timespec="seconds")
+                         if changed or self.flags[i["f"]] else ""})
         pd.DataFrame(rows).to_csv(self.dest / REVIEW_CSV, index=False)
         rej = [r["file"] for r in rows if r["auto_status"] == "kept" and r["human_decision"] == "discard"]
         (self.dest / REVIEW_REJECTS).write_text("".join(f"{f}\n" for f in rej), encoding="utf-8")
+        if self.inpainted:
+            gen = [r["file"] for r in rows if r["gender_changed"]]
+            (self.dest / GENDER_LIST).write_text("".join(f"{f}\n" for f in gen), encoding="utf-8")
 
 
 PAGE = r"""<!doctype html><html lang="en"><meta charset="utf-8"><title>Review</title>
@@ -240,26 +273,37 @@ button.on{background:var(--acc);color:#fff;border-color:var(--acc)}
 #lbw{display:flex;gap:8px;align-items:center}
 #lb img{max-width:95vw;max-height:85vh}#lb.pair img{max-width:47vw}#lb p{color:#fff;margin:8px;max-width:95vw;text-align:center}
 .mut{color:var(--mut)}
+.c .g{position:absolute;top:4px;left:4px;font-size:11px;padding:1px 6px;border-radius:9px;color:#000;background:#ffd60a;display:none}
+.c.gf .g{display:block}.c.gf{outline:3px solid #ffd60a;outline-offset:-7px}
+#gmode{display:none}
+body.gc .c{border-width:4px}body.gc .c.male{border-color:#3b82f6}body.gc .c.female{border-color:#8e4ec6}
+body.gc .c.auto-d{border-color:#e08a00}body.gc .c.flip.k{border-color:var(--bad)}body.gc .c.flip.d{border-color:var(--good)}
+#legend{display:none}#legend b{display:inline-block;width:12px;height:12px;border-radius:3px;vertical-align:-1px;margin:0 3px 0 6px}
 </style>
 <header>
  <span id="tabs"></span>
  <select id="reason"></select>
  <label>size <input id="size" type="range" min="90" max="420" value="160"></label>
  <label><input id="frame" type="checkbox"> <span id="grp">whole frame</span></label>
+ <label id="gmode">click = <select id="mode"><option value="d">discard / restore</option>
+  <option value="g">flag gender change</option></select></label>
+  <span id="legend" class="mut">dataset gender:<b style="background:#3b82f6"></b>M<b style="background:#8e4ec6"></b>F</span>
  <span id="stat" class="mut"></span><span id="saved" class="mut"></span>
 </header>
 <div id="grid"></div>
 <div id="lb"><div id="lbw"><img id="lbo"><img id="lbi"></div><p id="lbt"></p></div>
 <script>
-let ITEMS=[],DEC={},tab="kept",last=null,view=[],open=-1;
+let ITEMS=[],DEC={},FLAG=null,tab="kept",last=null,view=[],open=-1;
 const $=s=>document.querySelector(s);
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
 const flipped=i=>DEC[i.f]!==(i.s==="kept"?"keep":"discard");
-const cls=i=>"c "+(i.s==="discarded"?"auto-d ":"")+(flipped(i)?"flip "+(i.s==="kept"?"k":"d"):"");
+const cls=i=>"c "+(i.s==="discarded"?"auto-d ":"")+(flipped(i)?"flip "+(i.s==="kept"?"k":"d"):"")+(FLAG&&FLAG[i.f]?" gf":"")+(i.gd==="M"?" male":i.gd==="F"?" female":"");
 async function init(){
- const r=await (await fetch("/data")).json();ITEMS=r.items;DEC=r.decisions;
+ const r=await (await fetch("/data")).json();ITEMS=r.items;DEC=r.decisions;FLAG=r.flags;
  if(r.group)$("#grp").textContent="whole "+r.group;
  const tabs=[["kept","Kept"],["discarded","Discarded"],["all","All"]];
+ if(FLAG){$("#gmode").style.display="inline";tabs.push(["gender","Gender changed"])}
+ if(r.gender_colors){document.body.classList.add("gc");$("#legend").style.display="inline"}
  $("#tabs").innerHTML=tabs.map(([k,l])=>`<button data-t="${k}">${l}</button>`).join(" ");
  $("#tabs").onclick=e=>{if(e.target.dataset.t){tab=e.target.dataset.t;render()}};
  $("#reason").onchange=render;
@@ -273,25 +317,32 @@ function render(){
  $("#reason").innerHTML=`<option value="">all reasons</option>`+reasons.map(r=>`<option>${esc(r)}</option>`).join("");
  $("#reason").value=reasons.includes(cur)?cur:"";
  const rs=$("#reason").value;
- view=ITEMS.filter(i=>(tab==="all"||i.s===tab)&&(!rs||i.r===rs));
+ // Kept / Discarded follow the CURRENT decision (automatic status changed by your clicks), in every mode
+ const st=i=>DEC[i.f]==="keep"?"kept":"discarded";
+ view=ITEMS.filter(i=>(tab==="all"||(tab==="gender"?FLAG[i.f]:st(i)===tab))&&(!rs||i.r===rs));
  $("#grid").innerHTML=view.map((i,n)=>`<div class="${cls(i)}" data-n="${n}">
   <img loading="lazy" src="/thumb/${encodeURIComponent(i.f)}"><span class="m">${i.s==="kept"?"discard":"restore"}</span>
-  <span class="t" title="${esc(i.f+(i.p?" · "+i.p:""))}">${esc(i.rid||i.f)}${i.r?" · "+esc(i.r):""}</span></div>`).join("");
+  <span class="g">gender changed</span>
+  <span class="t" title="${esc(i.f+(i.p?" · "+i.p:""))}">${i.eg?"<b>"+esc(i.eg)+"</b> · ":""}${esc(i.rid||i.f)}${i.r?" · "+esc(i.r):""}</span></div>`).join("");
  stat();
 }
 function stat(){
  const rej=ITEMS.filter(i=>i.s==="kept"&&flipped(i)).length,res=ITEMS.filter(i=>i.s==="discarded"&&flipped(i)).length;
- $("#stat").textContent=`${view.length} shown · to discard: ${rej} · to restore: ${res}`;
+ const g=FLAG?ITEMS.filter(i=>FLAG[i.f]).length:0;
+ $("#stat").textContent=`${view.length} shown · to discard: ${rej} · to restore: ${res}`+(FLAG?` · gender changed: ${g}`:"");
 }
-let timer=null;const pending={};
-function push(ch){Object.assign(pending,ch);clearTimeout(timer);timer=setTimeout(async()=>{
- const b=JSON.stringify(pending);for(const k in pending)delete pending[k];
+let timer=null;const pending={d:{},g:{}};
+function push(ch,kind="d"){Object.assign(pending[kind],ch);clearTimeout(timer);timer=setTimeout(async()=>{
+ const b=JSON.stringify(pending);pending.d={};pending.g={};
  const r=await fetch("/save",{method:"POST",body:b});$("#saved").textContent=r.ok?" · saved":" · SAVE FAILED";},250)}
-function toggle(ns){
- const first=view[ns[0]];const to=DEC[first.f]==="keep"?"discard":"keep";const ch={};
+function toggle(ns,kind){
+ kind=kind||(FLAG&&$("#mode").value==="g"?"g":"d");
+ const first=view[ns[0]];const ch={};
  let targets=ns.map(n=>view[n]);
  if($("#frame").checked){const frs=new Set(targets.map(t=>t.fr));targets=view.filter(i=>frs.has(i.fr))}
- targets.forEach(t=>{DEC[t.f]=to;ch[t.f]=to});push(ch);
+ if(kind==="g"){const to=FLAG[first.f]?0:1;targets.forEach(t=>{FLAG[t.f]=to;ch[t.f]=to})}
+ else{const to=DEC[first.f]==="keep"?"discard":"keep";targets.forEach(t=>{DEC[t.f]=to;ch[t.f]=to})}
+ push(ch,kind);
  targets.forEach(t=>{const el=$(`.c[data-n="${view.indexOf(t)}"]`);if(el)el.className=cls(t)});
  stat();
 }
@@ -303,20 +354,21 @@ function show(n){if(n<0||n>=view.length)return;open=n;const i=view[n];$("#lb").s
  $("#lb").classList.toggle("pair",!!i.o);$("#lbo").style.display=i.o?"":"none";
  if(i.o)$("#lbo").src="/orig/"+encodeURIComponent(i.f);
  $("#lbi").src="/img/"+encodeURIComponent(i.f);
- $("#lbt").textContent=(i.o?"left: original · right: inpainted · ":"")+(i.p?`"${i.p}" · `:"")+
-  `${i.f} · ${i.s}${i.r?" · "+i.r:""} · now: ${DEC[i.f]}  (Space toggles)`}
+ $("#lbt").textContent=(i.o?"left: original · right: inpainted · ":"")+(i.eg?`actor ${i.eg} · `:"")+(i.p?`"${i.p}" · `:"")+
+  `${i.f} · ${i.s}${i.r?" · "+i.r:""} · now: ${DEC[i.f]}`+(FLAG?(FLAG[i.f]?" · GENDER CHANGED":"")+"  (Space: discard/restore, G: gender change)":"  (Space toggles)")}
 function close_(){open=-1;$("#lb").style.display="none"}
 document.addEventListener("keydown",e=>{
  if(open<0){return}
  if(e.key==="Escape")close_();
  else if(e.key==="ArrowRight")show(open+1);else if(e.key==="ArrowLeft")show(open-1);
- else if(e.key===" "){e.preventDefault();toggle([open]);show(open)}});
+ else if(e.key===" "){e.preventDefault();toggle([open],"d");show(open)}
+ else if((e.key==="g"||e.key==="G")&&FLAG){toggle([open],"g");show(open)}});
 $("#lb").onclick=e=>{if(e.target.id==="lb"||e.target.id==="lbw")close_()};
 init();
 </script></html>"""
 
 
-def make_handler(store: Store, thumb_dir: Path, group: str = ""):
+def make_handler(store: Store, thumb_dir: Path, group: str = "", gender_colors: bool = False):
     by_name = store.auto
 
     class H(BaseHTTPRequestHandler):
@@ -341,9 +393,11 @@ def make_handler(store: Store, thumb_dir: Path, group: str = ""):
             if path == "/":
                 return self.send(200, PAGE.encode(), "text/html; charset=utf-8")
             if path == "/data":
-                items = [{k: i[k] for k in ("f", "s", "r", "fr", "rid", "p", "o") if k in i} for i in store.items]
+                items = [{k: i[k] for k in ("f", "s", "r", "fr", "rid", "p", "o", "eg", "gd") if k in i} for i in store.items]
                 return self.send(200, json.dumps({"items": items, "decisions": store.decisions,
-                                                  "group": group}).encode(), "application/json")
+                                                  "flags": store.flags if store.inpainted else None,
+                                                  "group": group, "gender_colors": gender_colors}).encode(),
+                                 "application/json")
             if path.startswith("/thumb/"):
                 p = thumb_dir / (Path(path[7:]).stem + ".jpg")
                 return self.send(200, p.read_bytes(), "image/jpeg") if p.exists() else self.send(404, b"", "text/plain")
@@ -381,6 +435,8 @@ def build_parser():
     ap.add_argument("--inpainted", type=Path, default=None, metavar="RECORDS",
                     help="human review of the inpainted images listed in the fooocus results.json")
     ap.add_argument("--no-orig", action="store_true", help="with --inpainted: do not show the original frame")
+    ap.add_argument("--gender-colors", action="store_true",
+                    help="with --inpainted: blue border = male actor, purple = female actor (RAVDESS: odd/even actor)")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 to reach it from another machine (no password!)")
     ap.add_argument("--thumb", type=int, default=260, help="thumbnail size in pixels (long side)")
@@ -415,7 +471,10 @@ def main(argv=None):
     if missing:
         print(f"[warn] {len(missing)} images cannot be read and will have no thumbnail, e.g. {missing[:3]}")
     store = Store(dest, items)
-    srv = ThreadingHTTPServer((a.host, a.port), make_handler(store, thumb_dir, group))
+    if a.gender_colors and not a.inpainted:
+        print("[warn] --gender-colors works with --inpainted only, ignored")
+    srv = ThreadingHTTPServer((a.host, a.port), make_handler(store, thumb_dir, group,
+                                                             gender_colors=bool(a.gender_colors and a.inpainted)))
     print(f"Open http://{'localhost' if a.host in ('0.0.0.0', '127.0.0.1') else a.host}:{a.port}   (Ctrl+C to stop)")
     print(f"Decisions are saved to {dest / REVIEW_CSV} and {dest / REVIEW_REJECTS}")
     try:
