@@ -13,6 +13,13 @@ and serves a page on http://127.0.0.1:<port>. In the page:
     Kept) when the tab is redrawn. Red border = discarded by you, green = brought back, orange = discarded
     by the automatic step.
 
+Pages: a big dataset is shown --per-page thumbnails at a time (default 200; the page has a selector, 0 = all).
+The buttons |< < > >| (top and bottom of the grid), the page box, or the arrows Left / Right (with the large
+view closed) move between pages; in the large view the arrows go on to the next / previous page. The content
+of a tab is fixed when you open it (or change the reason filter): discarding an image does not shift the
+next pages, so you do not skip any image. Click the tab again to redraw it with the current decisions.
+With --lazy-thumbs the thumbnails are built when a page asks for them, not all at start.
+
 Every change is saved at once (no button to press) to <dest>/manual_review.csv, with one row per image:
 
   file, auto_status (kept|discarded), auto_reason, human_decision (keep|discard), changed (0|1), final_status
@@ -24,6 +31,7 @@ makes the filter remember them. The page reloads a previous manual_review.csv, s
   python review_gallery.py --out res_d1
   python review_gallery.py --out res_d1 --port 8765 --host 0.0.0.0      # on a server: ssh -L 8765:localhost:8765 ...
   python review_gallery.py --dest res_d1/filtered --thumb 200
+  python review_gallery.py --out res_d1 --per-page 100 --lazy-thumbs
 
 Input from stage F: with --sensitive the gallery reads f_sensitive.csv (written by f_sensitive.py) instead of
 kept.csv / discarded.csv. The detected faces (green) and plates (red) are drawn on the thumbnails, "Discarded"
@@ -40,7 +48,8 @@ filter tables. Every inpainted image starts in "Kept" (in "Discarded" only if fo
 or the file is missing); click the ones to throw away. Each thumbnail shows the original frame on top and the
 inpainted one below (--no-orig: the inpainted only); the large view shows them side by side with the prompt.
 "whole video" selects every frame of the same video. The inpainted file is <folder of mask_path>/<name of
-the url>, the frame id is X of X_mask.png. The review is saved in <out>/inpaint_review/ (or --dest, default
+the url> (X_inpainted-0.png) or, if that is not there, the same name without -0 (X_inpainted.png); the frame
+id is X of X_mask.png. The review is saved in <out>/inpaint_review/ (or --dest, default
 the folder of RECORDS/inpaint_review/): manual_review.csv also has record_id and prompt, review_rejects.txt
 lists the inpainted images you discarded.
 Gender change: the label shows the actor and the gender expected from RAVDESS (odd actor = M, even = F); with
@@ -56,10 +65,15 @@ orange), the gender change flag is a yellow inner outline.
   python review_gallery.py --inpainted /data/results.jsonl --out /data/results
   python review_gallery.py --inpainted /data/results.jsonl --dest /data/review --no-orig
 
+  shullani@lamarr:~/Documents/Research/IAPP/DETECTOR/iqa_detector/eval_suite$ pixi run python review_gallery.py 
+  --inpainted /Scratch/Shullani/btb-Ravdness/Dataset/RAVDNESS-V5/results.jsonl --out /Scratch/Shullani/prova-results/ 
+  --gender-colors --per-page 50 --lazy-thumbs
+
 Only for local use: no authentication, do not expose it on an untrusted network.
 """
 import argparse
 import json
+import os
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -80,6 +94,26 @@ THUMB_DIR = "review_thumbs"
 INPAINT_REVIEW_DIR = "inpaint_review"
 GENDER_LIST = "gender_changed.txt"
 FRAME_RE = re.compile(r"(frame_\d+)")
+# shown in place of a thumbnail whose image cannot be read (missing, empty or damaged file)
+BROKEN_SVG = (b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160"><rect width="160" height="160" '
+              b'fill="#3a1d1f"/><text x="80" y="76" fill="#ff8b8b" font-family="sans-serif" font-size="15" '
+              b'text-anchor="middle">cannot read</text><text x="80" y="96" fill="#ff8b8b" font-family="sans-serif" '
+              b'font-size="15" text-anchor="middle">the image</text></svg>')
+
+try:                                                     # OpenCV's own warning would repeat for every request
+    cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_ERROR)
+except AttributeError:
+    pass
+
+
+def _imread(p):
+    """cv2.imread, None for a missing or empty file (without OpenCV's warning)."""
+    try:
+        if not p or os.path.getsize(p) == 0:
+            return None
+    except OSError:
+        return None
+    return cv2.imread(str(p))
 
 
 def load_items(dest: Path):
@@ -124,13 +158,25 @@ def _clean(p):
     return re.sub(r"\s+", "", p) if isinstance(p, str) else ""
 
 
+def _inpainted_file(folder: Path, url_name: str, rid: str, used: set) -> Path:
+    """The inpainted file on disk. Fooocus names it <id>_inpainted-0.png in the url, but the saved copy can be
+    <id>_inpainted.png (without -N): try the url name, then without -N, then <id>_inpainted.png. A file already
+    taken by another result of the same record is skipped; with no match the url name is kept (file missing)."""
+    ext = Path(url_name).suffix or ".png"
+    for cand in (url_name, re.sub(r"-\d+(\.\w+)$", r"\1", url_name), f"{rid}_inpainted{ext}"):
+        p = folder / cand
+        if p not in used and p.is_file():
+            return p
+    return folder / url_name
+
+
 def load_items_inpainted(records: Path, with_orig: bool = True):
     """Items from the fooocus results.json: one per inpainted image (result[]), 'kept' unless fooocus failed."""
     if not records.exists():
         raise SystemExit(f"{records} not found")
     text = records.read_text(encoding="utf-8").strip()
     recs = json.loads(text) if text.startswith("[") else [json.loads(x) for x in text.splitlines() if x.strip()]
-    items = []
+    items, used = [], set()
     for r in recs:
         mask = _clean(r.get("mask_path"))
         rid = Path(mask).name[:-len("_mask.png")] if mask.endswith("_mask.png") else _clean(r.get("record_id"))
@@ -138,10 +184,11 @@ def load_items_inpainted(records: Path, with_orig: bool = True):
             url = _clean(res.get("url"))
             if not url:
                 continue
-            name = Path(urlparse(url).path).name
-            path = Path(mask).parent / name
+            path = _inpainted_file(Path(mask).parent, Path(urlparse(url).path).name, rid, used)
+            used.add(path)
+            name = path.name
             fail = res.get("finish_reason") not in (None, "SUCCESS")
-            why = f"fooocus: {res.get('finish_reason')}" if fail else ("" if path.exists() else "file missing")
+            why = f"fooocus: {res.get('finish_reason')}" if fail else _missing(path)
             it = {"f": name, "path": str(path), "s": "discarded" if why else "kept", "r": why,
                   "fr": rid.rsplit("_", 1)[0],                 # the video: "whole video" selects all its frames
                   "rid": rid, "p": r.get("prompt") or ""}
@@ -157,6 +204,14 @@ def load_items_inpainted(records: Path, with_orig: bool = True):
     return items
 
 
+def _missing(path: Path) -> str:
+    """'' if the file is there and not empty, else the reason."""
+    try:
+        return "" if path.stat().st_size > 0 else "file empty"
+    except OSError:
+        return "file missing"
+
+
 def _fit(img, size):
     h, w = img.shape[:2]
     k = size / max(h, w)
@@ -168,15 +223,22 @@ def _tag(img, text):
     cv2.putText(img, text, (4, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1, cv2.LINE_AA)
 
 
+def _write_jpg(out: Path, img):
+    """Write through a temporary file, so a page never reads a thumbnail half written (--lazy-thumbs)."""
+    tmp = out.with_name(f"{out.stem}.{threading.get_ident()}.tmp.jpg")
+    cv2.imwrite(str(tmp), img, [cv2.IMWRITE_JPEG_QUALITY, 82])
+    os.replace(tmp, out)
+
+
 def make_thumb(item, thumb_dir: Path, size: int):
     out = thumb_dir / (Path(item["f"]).stem + ".jpg")
     if out.exists():
         return True
-    img = cv2.imread(item["path"])
+    img = _imread(item["path"])
     if img is None:
         return False
     if item.get("orig"):                                 # inpainted review: original on top, inpainted below
-        orig = cv2.imread(item["orig"])
+        orig = _imread(item["orig"])
         if orig is not None:
             orig = cv2.resize(orig, (img.shape[1], img.shape[0]), interpolation=cv2.INTER_AREA)
             top, _ = _fit(orig, size)
@@ -185,13 +247,13 @@ def make_thumb(item, thumb_dir: Path, size: int):
             _tag(bottom, "inpainted")
             sep = np.full((2, top.shape[1], 3), 255, dtype=top.dtype)
             img, _ = _fit(cv2.vconcat([top, sep, bottom]), size)
-            cv2.imwrite(str(out), img, [cv2.IMWRITE_JPEG_QUALITY, 82])
+            _write_jpg(out, img)
             return True
     img, k = _fit(img, size)
     for b in item.get("boxes", []):                      # detections of stage F: face green, plate red
         x1, y1, x2, y2 = (int(v * k) for v in b["box"])
         cv2.rectangle(img, (x1, y1), (x2, y2), (0, 200, 0) if b["kind"] == "face" else (0, 0, 255), 2)
-    cv2.imwrite(str(out), img, [cv2.IMWRITE_JPEG_QUALITY, 82])
+    _write_jpg(out, img)
     return True
 
 
@@ -259,8 +321,11 @@ PAGE = r"""<!doctype html><html lang="en"><meta charset="utf-8"><title>Review</t
 @media (prefers-color-scheme:light){:root{--bg:#f4f5f7;--fg:#1d2024;--mut:#667;--card:#fff}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px system-ui,sans-serif}
 header{position:sticky;top:0;z-index:5;background:var(--card);padding:8px 12px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;border-bottom:1px solid #0003}
-button,select{background:var(--bg);color:var(--fg);border:1px solid #8884;border-radius:6px;padding:5px 10px;font:inherit;cursor:pointer}
+button,select,input[type=number]{background:var(--bg);color:var(--fg);border:1px solid #8884;border-radius:6px;padding:5px 10px;font:inherit;cursor:pointer}
 button.on{background:var(--acc);color:#fff;border-color:var(--acc)}
+button:disabled{opacity:.4;cursor:default}
+.pager{display:inline-flex;gap:4px;align-items:center}.pager input{width:5.5em;padding:5px 6px;cursor:text}
+#pbot{display:flex;justify-content:center;padding:6px 10px 18px}
 #grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(var(--s,160px),1fr));gap:6px;padding:10px}
 .c{position:relative;background:var(--card);border:3px solid transparent;border-radius:6px;overflow:hidden;cursor:pointer;aspect-ratio:1;user-select:none}
 .c img{width:100%;height:100%;object-fit:contain;display:block}
@@ -288,16 +353,25 @@ body.gc .c.auto-d{border-color:#e08a00}body.gc .c.flip.k{border-color:var(--bad)
  <label id="gmode">click = <select id="mode"><option value="d">discard / restore</option>
   <option value="g">flag gender change</option></select></label>
   <span id="legend" class="mut">dataset gender:<b style="background:#3b82f6"></b>M<b style="background:#8e4ec6"></b>F</span>
+ <span class="pager"><button data-g="first" title="first page">|&lt;</button><button data-g="prev" title="previous page (Left)">&lt;</button>
+  page <input class="pnum" type="number" min="1" value="1"> <span class="ptot"></span>
+  <button data-g="next" title="next page (Right)">&gt;</button><button data-g="last" title="last page">&gt;|</button></span>
+ <label>per page <select id="per"></select></label>
  <span id="stat" class="mut"></span><span id="saved" class="mut"></span>
 </header>
 <div id="grid"></div>
+<div id="pbot"><span class="pager"><button data-g="first">|&lt;</button><button data-g="prev">&lt;</button>
+  page <input class="pnum" type="number" min="1" value="1"> <span class="ptot"></span>
+  <button data-g="next">&gt;</button><button data-g="last">&gt;|</button></span></div>
 <div id="lb"><div id="lbw"><img id="lbo"><img id="lbi"></div><p id="lbt"></p></div>
 <script>
-let ITEMS=[],DEC={},FLAG=null,tab="kept",last=null,view=[],open=-1;
-const $=s=>document.querySelector(s);
+// list = the images of the open tab (fixed when the tab is opened), view = the page of list on screen
+let ITEMS=[],DEC={},FLAG=null,tab="kept",last=null,list=[],view=[],open=-1,page=0,per=200;
+const $=s=>document.querySelector(s),$$=s=>document.querySelectorAll(s);
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
 const flipped=i=>DEC[i.f]!==(i.s==="kept"?"keep":"discard");
 const cls=i=>"c "+(i.s==="discarded"?"auto-d ":"")+(flipped(i)?"flip "+(i.s==="kept"?"k":"d"):"")+(FLAG&&FLAG[i.f]?" gf":"")+(i.gd==="M"?" male":i.gd==="F"?" female":"");
+const pages=()=>per?Math.max(1,Math.ceil(list.length/per)):1;
 async function init(){
  const r=await (await fetch("/data")).json();ITEMS=r.items;DEC=r.decisions;FLAG=r.flags;
  if(r.group)$("#grp").textContent="whole "+r.group;
@@ -308,28 +382,48 @@ async function init(){
  $("#tabs").onclick=e=>{if(e.target.dataset.t){tab=e.target.dataset.t;render()}};
  $("#reason").onchange=render;
  $("#size").oninput=e=>document.documentElement.style.setProperty("--s",e.target.value+"px");
+ per=Math.max(0,+r.per_page||0);
+ const opts=[...new Set([50,100,200,500,1000,r.per_page,per])].filter(v=>v>0).sort((a,b)=>a-b).concat([0]);
+ $("#per").innerHTML=opts.map(v=>`<option value="${v}">${v||"all"}</option>`).join("");
+ $("#per").value=per;
+ $("#per").onchange=e=>{const first=page*per;per=+e.target.value;
+  page=per?Math.floor(first/per):0;draw()};          // keep the first image on screen in the new page
+ $$(".pager").forEach(p=>p.addEventListener("click",e=>{const g=e.target.dataset.g;if(g)go(g)}));
+ $$(".pnum").forEach(x=>x.onchange=e=>{page=(+e.target.value||1)-1;draw()});
  render();
 }
-function render(){
- document.querySelectorAll("#tabs button").forEach(b=>b.classList.toggle("on",b.dataset.t===tab));
+function render(){   // (re)reads the tab: Kept / Discarded follow the CURRENT decision, in every mode
+ $$("#tabs button").forEach(b=>b.classList.toggle("on",b.dataset.t===tab));
  const reasons=[...new Set(ITEMS.filter(i=>i.s==="discarded").map(i=>i.r))].sort();
  const cur=$("#reason").value;
  $("#reason").innerHTML=`<option value="">all reasons</option>`+reasons.map(r=>`<option>${esc(r)}</option>`).join("");
  $("#reason").value=reasons.includes(cur)?cur:"";
  const rs=$("#reason").value;
- // Kept / Discarded follow the CURRENT decision (automatic status changed by your clicks), in every mode
  const st=i=>DEC[i.f]==="keep"?"kept":"discarded";
- view=ITEMS.filter(i=>(tab==="all"||(tab==="gender"?FLAG[i.f]:st(i)===tab))&&(!rs||i.r===rs));
+ list=ITEMS.filter(i=>(tab==="all"||(tab==="gender"?FLAG[i.f]:st(i)===tab))&&(!rs||i.r===rs));
+ page=0;draw();
+}
+function draw(){     // shows page `page` of list
+ page=Math.min(Math.max(page,0),pages()-1);
+ view=per?list.slice(page*per,(page+1)*per):list;last=null;
  $("#grid").innerHTML=view.map((i,n)=>`<div class="${cls(i)}" data-n="${n}">
   <img loading="lazy" src="/thumb/${encodeURIComponent(i.f)}"><span class="m">${i.s==="kept"?"discard":"restore"}</span>
   <span class="g">gender changed</span>
   <span class="t" title="${esc(i.f+(i.p?" · "+i.p:""))}">${i.eg?"<b>"+esc(i.eg)+"</b> · ":""}${esc(i.rid||i.f)}${i.r?" · "+esc(i.r):""}</span></div>`).join("");
+ const np=pages();
+ $$(".pnum").forEach(x=>{x.value=page+1;x.max=np});$$(".ptot").forEach(x=>x.textContent="/ "+np);
+ $$('.pager [data-g="first"],.pager [data-g="prev"]').forEach(b=>b.disabled=page===0);
+ $$('.pager [data-g="next"],.pager [data-g="last"]').forEach(b=>b.disabled=page>=np-1);
+ $("#pbot").style.display=np>1?"flex":"none";
+ window.scrollTo(0,0);
  stat();
 }
+function go(g){page=g==="first"?0:g==="prev"?page-1:g==="next"?page+1:pages()-1;draw()}
 function stat(){
  const rej=ITEMS.filter(i=>i.s==="kept"&&flipped(i)).length,res=ITEMS.filter(i=>i.s==="discarded"&&flipped(i)).length;
- const g=FLAG?ITEMS.filter(i=>FLAG[i.f]).length:0;
- $("#stat").textContent=`${view.length} shown · to discard: ${rej} · to restore: ${res}`+(FLAG?` · gender changed: ${g}`:"");
+ const g=FLAG?ITEMS.filter(i=>FLAG[i.f]).length:0,a=list.length?page*per+1:0;
+ const shown=per&&list.length>per?`${a}–${a+view.length-1} of ${list.length}`:`${list.length}`;
+ $("#stat").textContent=`${shown} shown · to discard: ${rej} · to restore: ${res}`+(FLAG?` · gender changed: ${g}`:"");
 }
 let timer=null;const pending={d:{},g:{}};
 function push(ch,kind="d"){Object.assign(pending[kind],ch);clearTimeout(timer);timer=setTimeout(async()=>{
@@ -339,7 +433,8 @@ function toggle(ns,kind){
  kind=kind||(FLAG&&$("#mode").value==="g"?"g":"d");
  const first=view[ns[0]];const ch={};
  let targets=ns.map(n=>view[n]);
- if($("#frame").checked){const frs=new Set(targets.map(t=>t.fr));targets=view.filter(i=>frs.has(i.fr))}
+ // "whole frame / video": every image of the group in the tab, on this page and on the others
+ if($("#frame").checked){const frs=new Set(targets.map(t=>t.fr));targets=list.filter(i=>frs.has(i.fr))}
  if(kind==="g"){const to=FLAG[first.f]?0:1;targets.forEach(t=>{FLAG[t.f]=to;ch[t.f]=to})}
  else{const to=DEC[first.f]==="keep"?"discard":"keep";targets.forEach(t=>{DEC[t.f]=to;ch[t.f]=to})}
  push(ch,kind);
@@ -350,15 +445,21 @@ $("#grid").addEventListener("click",e=>{const c=e.target.closest(".c");if(!c)ret
  if(e.shiftKey&&last!==null){const [a,b]=[Math.min(last,n),Math.max(last,n)];toggle(Array.from({length:b-a+1},(_,k)=>a+k))}
  else toggle([n]);last=n});
 $("#grid").addEventListener("dblclick",e=>{const c=e.target.closest(".c");if(c)show(+c.dataset.n)});
-function show(n){if(n<0||n>=view.length)return;open=n;const i=view[n];$("#lb").style.display="flex";
+function show(n){
+ if(n>=view.length&&page<pages()-1){page++;draw();n=0}               // the large view goes on to the next page
+ else if(n<0&&page>0){page--;draw();n=view.length-1}
+ if(n<0||n>=view.length)return;open=n;const i=view[n];$("#lb").style.display="flex";
  $("#lb").classList.toggle("pair",!!i.o);$("#lbo").style.display=i.o?"":"none";
  if(i.o)$("#lbo").src="/orig/"+encodeURIComponent(i.f);
  $("#lbi").src="/img/"+encodeURIComponent(i.f);
- $("#lbt").textContent=(i.o?"left: original · right: inpainted · ":"")+(i.eg?`actor ${i.eg} · `:"")+(i.p?`"${i.p}" · `:"")+
+ $("#lbt").textContent=`[${page*per+n+1}/${list.length}] `+(i.o?"left: original · right: inpainted · ":"")+(i.eg?`actor ${i.eg} · `:"")+(i.p?`"${i.p}" · `:"")+
   `${i.f} · ${i.s}${i.r?" · "+i.r:""} · now: ${DEC[i.f]}`+(FLAG?(FLAG[i.f]?" · GENDER CHANGED":"")+"  (Space: discard/restore, G: gender change)":"  (Space toggles)")}
 function close_(){open=-1;$("#lb").style.display="none"}
 document.addEventListener("keydown",e=>{
- if(open<0){return}
+ if(open<0){                                       // large view closed: Left / Right change page
+  if(e.target.matches("input,select,textarea"))return;
+  if(e.key==="ArrowRight"&&page<pages()-1)go("next");else if(e.key==="ArrowLeft"&&page>0)go("prev");
+  return}
  if(e.key==="Escape")close_();
  else if(e.key==="ArrowRight")show(open+1);else if(e.key==="ArrowLeft")show(open-1);
  else if(e.key===" "){e.preventDefault();toggle([open],"d");show(open)}
@@ -368,8 +469,10 @@ init();
 </script></html>"""
 
 
-def make_handler(store: Store, thumb_dir: Path, group: str = "", gender_colors: bool = False):
+def make_handler(store: Store, thumb_dir: Path, group: str = "", gender_colors: bool = False,
+                 thumb_size: int = 260, per_page: int = 200):
     by_name = store.auto
+    bad, bad_lock = set(), threading.Lock()              # images that cannot be read: tried once, reported once
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -396,11 +499,22 @@ def make_handler(store: Store, thumb_dir: Path, group: str = "", gender_colors: 
                 items = [{k: i[k] for k in ("f", "s", "r", "fr", "rid", "p", "o", "eg", "gd") if k in i} for i in store.items]
                 return self.send(200, json.dumps({"items": items, "decisions": store.decisions,
                                                   "flags": store.flags if store.inpainted else None,
-                                                  "group": group, "gender_colors": gender_colors}).encode(),
+                                                  "group": group, "gender_colors": gender_colors,
+                                                  "per_page": per_page}).encode(),
                                  "application/json")
             if path.startswith("/thumb/"):
-                p = thumb_dir / (Path(path[7:]).stem + ".jpg")
-                return self.send(200, p.read_bytes(), "image/jpeg") if p.exists() else self.send(404, b"", "text/plain")
+                name = Path(path[7:]).name
+                p = thumb_dir / (Path(name).stem + ".jpg")
+                if not p.exists() and name in by_name and name not in bad:   # --lazy-thumbs: built on request
+                    if not make_thumb(by_name[name], thumb_dir, thumb_size):
+                        with bad_lock:
+                            bad.add(name)
+                        print(f"[warn] cannot read {by_name[name]['path']} ({len(bad)} so far)")
+                if p.exists():
+                    return self.send(200, p.read_bytes(), "image/jpeg")
+                if name in by_name:
+                    return self.send(200, BROKEN_SVG, "image/svg+xml")
+                return self.send(404, b"", "text/plain")
             if path.startswith("/img/"):                     # only files of the tables, never arbitrary paths
                 it = by_name.get(Path(path[5:]).name)
                 return self.send_file(Path(it["path"]) if it else None)
@@ -440,6 +554,10 @@ def build_parser():
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 to reach it from another machine (no password!)")
     ap.add_argument("--thumb", type=int, default=260, help="thumbnail size in pixels (long side)")
+    ap.add_argument("--per-page", type=int, default=200,
+                    help="thumbnails per page (0 = all in one page); the page can change it")
+    ap.add_argument("--lazy-thumbs", action="store_true",
+                    help="build the thumbnails when a page shows them, instead of all at start")
     ap.add_argument("--workers", type=int, default=8)
     return ap
 
@@ -464,17 +582,22 @@ def main(argv=None):
         items = load_items(dest)
     thumb_dir = dest / THUMB_DIR
     thumb_dir.mkdir(exist_ok=True)
-    print(f"{len(items)} images ({sum(i['s'] == 'kept' for i in items)} kept) - building thumbnails...")
-    with ThreadPoolExecutor(a.workers) as ex:
-        ok = list(ex.map(lambda i: make_thumb(i, thumb_dir, a.thumb), items))
-    missing = [i["f"] for i, o in zip(items, ok) if not o]
-    if missing:
-        print(f"[warn] {len(missing)} images cannot be read and will have no thumbnail, e.g. {missing[:3]}")
+    n_kept = sum(i["s"] == "kept" for i in items)
+    if a.lazy_thumbs:
+        print(f"{len(items)} images ({n_kept} kept) - thumbnails built page by page")
+    else:
+        print(f"{len(items)} images ({n_kept} kept) - building thumbnails...")
+        with ThreadPoolExecutor(a.workers) as ex:
+            ok = list(ex.map(lambda i: make_thumb(i, thumb_dir, a.thumb), items))
+        missing = [i["f"] for i, o in zip(items, ok) if not o]
+        if missing:
+            print(f"[warn] {len(missing)} images cannot be read and will have no thumbnail, e.g. {missing[:3]}")
     store = Store(dest, items)
     if a.gender_colors and not a.inpainted:
         print("[warn] --gender-colors works with --inpainted only, ignored")
     srv = ThreadingHTTPServer((a.host, a.port), make_handler(store, thumb_dir, group,
-                                                             gender_colors=bool(a.gender_colors and a.inpainted)))
+                                                             gender_colors=bool(a.gender_colors and a.inpainted),
+                                                             thumb_size=a.thumb, per_page=max(0, a.per_page)))
     print(f"Open http://{'localhost' if a.host in ('0.0.0.0', '127.0.0.1') else a.host}:{a.port}   (Ctrl+C to stop)")
     print(f"Decisions are saved to {dest / REVIEW_CSV} and {dest / REVIEW_REJECTS}")
     try:
